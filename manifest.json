@@ -1,6 +1,16 @@
 {
-  "totalBooks": 1,
+  "updatedAt": "2026-12-06T10:58:23.059Z",
+  "order": "newest-first",
+  "chunkSize": 1000,
+  "totalBooks": 33,
+  "newInThisRun": 32,
+  "nextGutendexPage": 16,
+  "nextDoabPage": 10,
   "chunks": [
-    { "file": "chunks/chunk-001.json", "count": 1 }
+    {
+      "file": "chunks/chunk-001.json",
+      "count": 33,
+      "frontLatest": true
+    }
   ]
 }
