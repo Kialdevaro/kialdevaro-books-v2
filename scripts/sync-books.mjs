@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const CHUNK_SIZE = 1000;
-const GUTENDEX_PAGES = 20; // ~640 buku per run
-const DOAB_PAGES = 15;     // ~300 buku per run
+const GUTENDEX_PAGES_PER_RUN = 15; // ~480 buku per run
+const DOAB_PAGES_PER_RUN = 10;     // ~200 buku per run
+const FETCH_TIMEOUT_MS = 6000;
 
 const ROOT = process.cwd();
 const CHUNKS_DIR = path.join(ROOT, 'chunks');
@@ -12,11 +13,18 @@ const MANIFEST_PATH = path.join(ROOT, 'manifest.json');
 fs.mkdirSync(CHUNKS_DIR, { recursive: true });
 
 async function fetchJson(url) {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'KialdevaroBookLibrary/2.0' }
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} (${url})`);
-  return res.json();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'KialdevaroDigitalArchive/2.2' }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function fromGutendex(item, timestamp) {
@@ -37,7 +45,7 @@ function fromGutendex(item, timestamp) {
     textUrl: txtUrl || htmlUrl || '',
     downloadUrl: epubUrl || txtUrl || pageUrl,
     sourceUrl: pageUrl,
-    summary: (Array.isArray(item.summaries) && item.summaries[0]) || `Buku Public Domain Project Gutenberg (#${item.id}).`,
+    summary: (Array.isArray(item.summaries) && item.summaries[0]) || `Arsip buku Public Domain Project Gutenberg (#${item.id}).`,
     subjects: Array.isArray(item.subjects) ? item.subjects.slice(0, 8) : [],
     languages: (item.languages || ['en']).join(', ').toUpperCase(),
     addedAt: timestamp,
@@ -70,38 +78,6 @@ function fromDoab(row, idx, timestamp) {
   };
 }
 
-async function fetchGutendexLatest(timestamp) {
-  const list = [];
-  let url = 'https://gutendex.com/books?sort=popular&page=1';
-  for (let p = 1; p <= GUTENDEX_PAGES && url; p++) {
-    try {
-      const data = await fetchJson(url);
-      for (const r of (data.results || [])) list.push(fromGutendex(r, timestamp));
-      url = data.next;
-    } catch {
-      break;
-    }
-  }
-  return list;
-}
-
-async function fetchDoabLatest(timestamp) {
-  const list = [];
-  for (let page = 0; page < DOAB_PAGES; page++) {
-    try {
-      const offset = page * 20;
-      const url = `https://directory.doabooks.org/rest/search?query=*:*&expand=metadata&limit=20&offset=${offset}`;
-      const data = await fetchJson(url);
-      const rows = Array.isArray(data) ? data : (data.items || data.results || []);
-      if (!rows.length) break;
-      rows.forEach((r, idx) => list.push(fromDoab(r, offset + idx, timestamp)));
-    } catch {
-      break;
-    }
-  }
-  return list;
-}
-
 function loadExistingBooks() {
   if (!fs.existsSync(CHUNKS_DIR)) return [];
   const files = fs.readdirSync(CHUNKS_DIR).filter(f => f.endsWith('.json')).sort();
@@ -115,39 +91,91 @@ function loadExistingBooks() {
   return existing;
 }
 
+function readPreviousManifest() {
+  try {
+    if (fs.existsSync(MANIFEST_PATH)) {
+      return JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+    }
+  } catch {}
+  return {};
+}
+
+async function fetchGutendexBatch(startPage, timestamp) {
+  const urls = [];
+  for (let p = startPage; p < startPage + GUTENDEX_PAGES_PER_RUN; p++) {
+    urls.push(`https://gutendex.com/books?page=${p}`);
+  }
+  const results = await Promise.allSettled(urls.map(u => fetchJson(u)));
+  const list = [];
+  for (const r of results) {
+    if (r.status === 'fulfilled' && Array.isArray(r.value?.results)) {
+      for (const item of r.value.results) {
+        list.push(fromGutendex(item, timestamp));
+      }
+    }
+  }
+  return list;
+}
+
+async function fetchDoabBatch(startOffsetPage, timestamp) {
+  const urls = [];
+  for (let i = 0; i < DOAB_PAGES_PER_RUN; i++) {
+    const offset = (startOffsetPage + i) * 20;
+    urls.push(`https://directory.doabooks.org/rest/search?query=*:*&expand=metadata&limit=20&offset=${offset}`);
+  }
+  const results = await Promise.allSettled(urls.map(u => fetchJson(u)));
+  const list = [];
+  results.forEach((r, idx) => {
+    if (r.status === 'fulfilled') {
+      const rows = Array.isArray(r.value) ? r.value : (r.value?.items || r.value?.results || []);
+      rows.forEach((row, rIdx) => {
+        list.push(fromDoab(row, (startOffsetPage + idx) * 20 + rIdx, timestamp));
+      });
+    }
+  });
+  return list;
+}
+
 async function main() {
+  const startedAt = Date.now();
   const now = new Date().toISOString();
-  const [gBooks, dBooks] = await Promise.all([
-    fetchGutendexLatest(now),
-    fetchDoabLatest(now)
+  const prevManifest = readPreviousManifest();
+
+  // Putar offset halaman tiap run agar katalog terus bertambah secara bertahap
+  const nextGutendexStart = ((prevManifest.nextGutendexPage || 1) % 200) || 1;
+  const nextDoabStart = ((prevManifest.nextDoabPage || 0) % 200);
+
+  const [gFresh, dFresh] = await Promise.all([
+    fetchGutendexBatch(nextGutendexStart, now),
+    fetchDoabBatch(nextDoabStart, now)
   ]);
 
-  // Update terbaru selalu ditaruh di paling depan, lalu digabung dengan data lama tanpa duplikat ID
-  const freshFront = [...gBooks, ...dBooks];
-  const oldBooks = loadExistingBooks();
+  // Item terbaru selalu diletakkan di bagian paling depan
+  const newestBatch = [...gFresh, ...dFresh];
+  const oldArchive = loadExistingBooks();
 
   const seen = new Set();
-  const mergedNewestFirst = [];
-  for (const item of [...freshFront, ...oldBooks]) {
-    if (!item || !item.id || seen.has(item.id)) continue;
-    seen.add(item.id);
-    mergedNewestFirst.push(item);
+  const merged = [];
+  for (const book of [...newestBatch, ...oldArchive]) {
+    if (!book || !book.id || seen.has(book.id)) continue;
+    seen.add(book.id);
+    merged.push(book);
   }
 
   for (const f of fs.readdirSync(CHUNKS_DIR)) {
     if (f.endsWith('.json')) fs.unlinkSync(path.join(CHUNKS_DIR, f));
   }
 
-  const chunkMeta = [];
-  for (let i = 0; i < mergedNewestFirst.length; i += CHUNK_SIZE) {
-    const slice = mergedNewestFirst.slice(i, i + CHUNK_SIZE);
+  const chunks = [];
+  for (let i = 0; i < merged.length; i += CHUNK_SIZE) {
+    const slice = merged.slice(i, i + CHUNK_SIZE);
     const num = String(Math.floor(i / CHUNK_SIZE) + 1).padStart(3, '0');
     const filename = `chunk-${num}.json`;
     fs.writeFileSync(path.join(CHUNKS_DIR, filename), JSON.stringify(slice), 'utf8');
-    chunkMeta.push({
+    chunks.push({
       file: `chunks/${filename}`,
       count: slice.length,
-      isLatestFront: i === 0
+      frontLatest: i === 0
     });
   }
 
@@ -155,16 +183,19 @@ async function main() {
     updatedAt: now,
     order: 'newest-first',
     chunkSize: CHUNK_SIZE,
-    totalBooks: mergedNewestFirst.length,
-    latestBatchCount: freshFront.length,
-    chunks: chunkMeta
+    totalBooks: merged.length,
+    newInThisRun: newestBatch.length,
+    nextGutendexPage: nextGutendexStart + GUTENDEX_PAGES_PER_RUN,
+    nextDoabPage: nextDoabStart + DOAB_PAGES_PER_RUN,
+    chunks
   };
 
   fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2), 'utf8');
-  console.log(`Selesai: ${mergedNewestFirst.length} buku (${freshFront.length} update terbaru di paling depan) -> ${chunkMeta.length} chunk.`);
+  const sec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  console.log(`Selesai (${sec}s): Total ${merged.length} buku | Baru di depan: ${newestBatch.length} | Total chunk: ${chunks.length}`);
 }
 
 main().catch(err => {
-  console.error(err);
+  console.error('Gagal:', err);
   process.exit(1);
 });
