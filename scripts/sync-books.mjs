@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const CHUNK_SIZE = 1000;
-const GUTENDEX_PAGES_PER_RUN = 15; // ~480 buku per run
-const DOAB_PAGES_PER_RUN = 10;     // ~200 buku per run
-const FETCH_TIMEOUT_MS = 6000;
+const GUTENDEX_PAGES_PER_RUN = 15;
+const DOAB_PAGES_PER_RUN = 10;
+const FETCH_TIMEOUT_MS = 8000;
+const MAX_RETRIES = 2;
 
 const ROOT = process.cwd();
 const CHUNKS_DIR = path.join(ROOT, 'chunks');
@@ -12,28 +13,64 @@ const MANIFEST_PATH = path.join(ROOT, 'manifest.json');
 
 fs.mkdirSync(CHUNKS_DIR, { recursive: true });
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 async function fetchJson(url) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'KialdevaroDigitalArchive/2.2' }
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
+  let lastErr;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'KialdevaroDigitalArchive/2.3 (+https://github.com/Kialdevaro/kialdevaro-books-v2)',
+          'Accept': 'application/json'
+        }
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < MAX_RETRIES) {
+        await sleep(500 * (attempt + 1));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw lastErr;
+}
+
+function toHttps(url) {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/^http:\/\//i, 'https://');
 }
 
 function fromGutendex(item, timestamp) {
   const f = item.formats || {};
-  const htmlUrl = f['text/html'] || f['text/html; charset=utf-8'] || '';
-  const txtUrl = f['text/plain; charset=utf-8'] || f['text/plain'] || '';
-  const epubUrl = f['application/epub+zip'] || '';
-  const cover = f['image/jpeg'] || `https://www.gutenberg.org/cache/epub/${item.id}/pg${item.id}.cover.medium.jpg`;
+  const epubUrl = toHttps(f['application/epub+zip']);
+  const pdfUrl = toHttps(f['application/pdf']);
+  const mobiUrl = toHttps(f['application/x-mobipocket-ebook']);
+  const txtUrl = toHttps(f['text/plain; charset=utf-8'] || f['text/plain']);
+  const htmlUrl = toHttps(f['text/html'] || f['text/html; charset=utf-8']);
+  const cover = toHttps(f['image/jpeg']) || `https://www.gutenberg.org/cache/epub/${item.id}/pg${item.id}.cover.medium.jpg`;
   const pageUrl = `https://www.gutenberg.org/ebooks/${item.id}`;
+
+  const downloadOptions = [];
+  if (pdfUrl) downloadOptions.push({ label: 'PDF (Sumber)', url: pdfUrl });
+  if (epubUrl) downloadOptions.push({ label: 'EPUB (Sumber)', url: epubUrl });
+  if (mobiUrl) downloadOptions.push({ label: 'MOBI (Sumber)', url: mobiUrl });
+  if (txtUrl) downloadOptions.push({ label: 'TXT (Sumber)', url: txtUrl });
+  if (htmlUrl) downloadOptions.push({ label: 'HTML / Web Reader', url: htmlUrl });
+  downloadOptions.push({ label: 'Halaman Resmi Gutenberg', url: pageUrl });
+
+  // Prioritaskan berkas unduhan langsung dari sumber (PDF / EPUB / MOBI / TXT), fallback ke halaman sumber
+  const primaryDownloadUrl = pdfUrl || epubUrl || mobiUrl || txtUrl || htmlUrl || pageUrl;
 
   return {
     id: `gutendex-${item.id}`,
@@ -43,7 +80,8 @@ function fromGutendex(item, timestamp) {
     cover,
     readUrl: htmlUrl || txtUrl || pageUrl,
     textUrl: txtUrl || htmlUrl || '',
-    downloadUrl: epubUrl || txtUrl || pageUrl,
+    downloadUrl: primaryDownloadUrl,
+    downloadOptions,
     sourceUrl: pageUrl,
     summary: (Array.isArray(item.summaries) && item.summaries[0]) || `Arsip buku Public Domain Project Gutenberg (#${item.id}).`,
     subjects: Array.isArray(item.subjects) ? item.subjects.slice(0, 8) : [],
@@ -53,12 +91,73 @@ function fromGutendex(item, timestamp) {
   };
 }
 
+function extractDoabUrls(row, fallbackPageUrl) {
+  const urls = new Set();
+  const addCandidate = (val) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      val.forEach(addCandidate);
+      return;
+    }
+    if (typeof val === 'object') {
+      if (val.value) addCandidate(val.value);
+      if (val.url) addCandidate(val.url);
+      if (val.retrieveLink) addCandidate(val.retrieveLink);
+      return;
+    }
+    const str = String(val).trim();
+    const match = str.match(/https?:\/\/[^\s"'<>]+/i);
+    if (match) {
+      urls.add(toHttps(match[0]));
+    }
+  };
+
+  addCandidate(row.bitstream);
+  addCandidate(row.bitstreams);
+  addCandidate(row.url);
+  addCandidate(row.uri);
+
+  const meta = row.metadata || row.expand?.metadata;
+  if (Array.isArray(meta)) {
+    for (const m of meta) {
+      const key = String(m.key || '').toLowerCase();
+      if (key.includes('identifier') || key.includes('uri') || key.includes('relation') || key.includes('bitstream')) {
+        addCandidate(m.value);
+      }
+    }
+  }
+
+  const options = [];
+  for (const u of urls) {
+    if (/\.pdf(\?|$)/i.test(u) || /bitstream/i.test(u) || /download/i.test(u)) {
+      options.push({ label: 'Berkas / PDF Sumber DOAB', url: u });
+    }
+  }
+  options.push({ label: 'Halaman Resmi DOAB', url: fallbackPageUrl });
+
+  // Deduplikasi berdasarkan URL
+  const uniqueOptions = [];
+  const seenUrls = new Set();
+  for (const opt of options) {
+    if (!opt.url || seenUrls.has(opt.url)) continue;
+    seenUrls.add(opt.url);
+    uniqueOptions.push(opt);
+  }
+
+  const directFile = uniqueOptions.find(o => !o.url.includes('directory.doabooks.org/handle/'));
+  return {
+    primaryDownloadUrl: (directFile && directFile.url) || fallbackPageUrl,
+    downloadOptions: uniqueOptions
+  };
+}
+
 function fromDoab(row, idx, timestamp) {
   const rawId = row.handle || row.uuid || row.id || `item-${idx}`;
   const handle = String(rawId).replace(/^.*handle\//, '');
   const url = handle ? `https://directory.doabooks.org/handle/${handle}` : 'https://directory.doabooks.org';
   const authors = Array.isArray(row.author) ? row.author.join(', ') : (row.author || 'Penulis Akademik');
   const subjects = Array.isArray(row.subject) ? row.subject.slice(0, 8) : (row.subject ? [row.subject] : ['Open Access']);
+  const { primaryDownloadUrl, downloadOptions } = extractDoabUrls(row, url);
 
   return {
     id: `doab-${handle || idx}`,
@@ -68,7 +167,8 @@ function fromDoab(row, idx, timestamp) {
     cover: 'https://cdn-icons-png.flaticon.com/512/13/13973.png',
     readUrl: url,
     textUrl: '',
-    downloadUrl: url,
+    downloadUrl: primaryDownloadUrl,
+    downloadOptions,
     sourceUrl: url,
     summary: row.abstract || 'Buku Open Access berlisensi terbuka dari Directory of Open Access Books (DOAB).',
     subjects,
@@ -141,7 +241,6 @@ async function main() {
   const now = new Date().toISOString();
   const prevManifest = readPreviousManifest();
 
-  // Putar offset halaman tiap run agar katalog terus bertambah secara bertahap
   const nextGutendexStart = ((prevManifest.nextGutendexPage || 1) % 200) || 1;
   const nextDoabStart = ((prevManifest.nextDoabPage || 0) % 200);
 
@@ -150,7 +249,6 @@ async function main() {
     fetchDoabBatch(nextDoabStart, now)
   ]);
 
-  // Item terbaru selalu diletakkan di bagian paling depan
   const newestBatch = [...gFresh, ...dFresh];
   const oldArchive = loadExistingBooks();
 
