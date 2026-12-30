@@ -1,11 +1,11 @@
 {
-  "updatedAt": "2026-12-29T23:00:01.021Z",
+  "updatedAt": "2026-12-30T04:43:37.458Z",
   "order": "newest-first",
   "chunkSize": 1000,
   "totalBooks": 33,
   "newInThisRun": 0,
-  "nextGutendexPage": 71,
-  "nextDoabPage": 180,
+  "nextGutendexPage": 86,
+  "nextDoabPage": 190,
   "chunks": [
     {
       "file": "chunks/chunk-001.json",
